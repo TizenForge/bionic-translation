@@ -2,9 +2,23 @@
 
 # bionic-translation
 
-This is the TizenForge fork of [bionic_translation](https://gitlab.com/android_translation_layer/bionic_translation), with changes since 2026. It loads the Android libraries of the [Android Translation Layer for Tizen](https://github.com/TizenForge/android-translation-layer) on the glibc of Samsung TVs. The fork adds linker namespaces, the system properties of Android, the thread structure and stack guard of Android on ARM, and the functions of Android 12 and later. It also adapts the libraries to the kernel and the code signing (UEP) of the TVs. The sections below are the README of upstream.
+Bionic Translation loads native Android libraries on the glibc used by Samsung TVs. The [Android Translation Layer for Tizen](https://github.com/TizenForge/android-translation-layer) includes it in the runtime. There is no separate TV installation.
 
-> Most of the TizenForge changes in this fork were written with AI tools.
+This fork adds linker namespaces, Android system properties, ARM thread and stack guard support, and functions from Android 12 and later. It also adapts the libraries to the TV kernel and code signing requirements.
+
+## Test with TizenForge
+
+To [install an Android app](https://github.com/TizenForge/tizenforge#install-an-android-app), use the CLI. To test changes to this library, keep this checkout next to `android-translation-layer` and follow its [build requirements](https://github.com/TizenForge/android-translation-layer#getting-started). From this directory, build the TV runtime with the local input.
+
+```sh
+nix build ../android-translation-layer#default --override-input bionic-translation .
+```
+
+This builds on the PC and does not install anything on the TV. The [CI workflow](.github/workflows/ci.yml) tests the same integration against the Tizen branch.
+
+## Upstream documentation
+
+The following notes come from [bionic_translation](https://gitlab.com/android_translation_layer/bionic_translation). They describe the upstream project and its standalone build.
 
 ### a set of libraries for loading bionic-linked .so files on musl/glibc
 
@@ -73,6 +87,8 @@ end
 This will break in the function that is trying to notify gdb, and use the information that's passed
 to this function to effectively do what the function should be doing already but for whatever reason
 fails at.
+
+> Most of the TizenForge changes in this fork were written with AI tools.
 
 ## License
 
