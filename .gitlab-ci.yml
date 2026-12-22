@@ -14,8 +14,6 @@ trigger_job:
 .test_job:
   rules:
     - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
-  variables:
-    GIT_SUBMODULE_STRATEGY: recursive
   artifacts:
     when: always
     paths:
@@ -26,8 +24,8 @@ trigger_job:
 .test_job-musl:
   extends: .test_job
   script:
-    - apk add meson gcc musl-dev g++ pc:egl pc:libelf pc:libbsd pc:libunwind bubblewrap tzdata
-    - cd ${CI_PROJECT_DIR} && meson setup build && meson test -C build
+    - apk add meson gcc musl-dev g++ pc:egl pc:libelf pc:libbsd pc:libunwind bubblewrap tzdata ca-certificates python3
+    - cd ${CI_PROJECT_DIR} && tests/fetch_cts.py tests/CtsBionicTestCases && meson setup build && meson test -C build
   image:
     name: alpine:edge
 
@@ -55,8 +53,8 @@ test_job-musl-aarch64:
   extends: .test_job
   script:
     - apt update
-    - apt install -y meson pkg-config build-essential libegl-dev libelf-dev libbsd-dev libunwind-dev bubblewrap tzdata
-    - cd ${CI_PROJECT_DIR} && meson setup build && meson test -C build
+    - apt install -y meson pkg-config build-essential libegl-dev libelf-dev libbsd-dev libunwind-dev bubblewrap tzdata ca-certificates python3
+    - cd ${CI_PROJECT_DIR} && tests/fetch_cts.py tests/CtsBionicTestCases && meson setup build && meson test -C build
   image:
     name: debian:sid
 

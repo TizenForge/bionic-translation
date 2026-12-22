@@ -1,0 +1,4 @@
+*.core
+tests/CtsBionicTestCases/
+__pycache__/
+/.idea/

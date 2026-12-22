@@ -1,0 +1,338 @@
+export enum State { waiting, running, passed, failed }
+
+export struct Row {
+    name: string,
+    state: State,
+    passed: int,
+    failed: int,
+    skipped: int,
+    total: int,
+    time: string,
+    last: string,
+    status: string,
+}
+
+export struct FailureRow {
+    name: string,
+    reason: string,
+}
+
+global Theme {
+    out property <color> background: #0e141b;
+    out property <color> panel: #18212b;
+    out property <color> selected: #223040;
+    out property <color> track: #2a3643;
+    out property <color> text: #f2f5f8;
+    out property <color> muted: #94a3b3;
+    out property <color> good: #4cc38a;
+    out property <color> bad: #ff6369;
+    out property <color> skip: #e5b454;
+    out property <color> accent: #52a9ff;
+    pure public function state-color(state: State) -> color {
+        state == State.passed ? good : state == State.failed ? bad : state == State.running ? accent : muted
+    }
+    pure public function state-text(state: State) -> string {
+        state == State.passed ? "Passed" : state == State.failed ? "Failed" : state == State.running ? "Running" : "Waiting"
+    }
+}
+
+component Badge inherits Rectangle {
+    in property <State> state;
+    width: 148px;
+    height: 44px;
+    border-radius: 22px;
+    background: Theme.state-color(state).with-alpha(0.16);
+    Text {
+        text: Theme.state-text(root.state);
+        color: Theme.state-color(root.state);
+        font-size: 24px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component Progress inherits Rectangle {
+    in property <Row> result;
+    property <length> unit: root.width / max(1, result.total);
+    background: Theme.track;
+    border-radius: root.height / 2;
+    clip: true;
+    Rectangle {
+        x: 0px;
+        width: root.unit * root.result.passed;
+        background: Theme.good;
+    }
+    Rectangle {
+        x: root.unit * root.result.passed;
+        width: root.unit * root.result.skipped;
+        background: Theme.skip;
+    }
+    Rectangle {
+        x: root.unit * (root.result.passed + root.result.skipped);
+        width: root.unit * root.result.failed;
+        background: Theme.bad;
+    }
+}
+
+component Tile inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> tint: Theme.text;
+    background: Theme.panel;
+    border-radius: 16px;
+    height: 132px;
+    VerticalLayout {
+        padding: 22px;
+        alignment: space-between;
+        Text {
+            text: root.value;
+            color: root.tint;
+            font-size: 48px;
+            font-weight: 600;
+        }
+        Text {
+            text: root.label;
+            color: Theme.muted;
+            font-size: 24px;
+        }
+    }
+}
+
+export component App inherits Window {
+    width: 1920px;
+    height: 1080px;
+    background: Theme.background;
+    forward-focus: scope;
+
+    in property <[Row]> rows;
+    in property <[FailureRow]> failures;
+    in property <State> overall;
+    in property <string> message;
+    in property <string> time;
+    in-out property <int> current;
+    // The selection follows the running suite until the user selects another one.
+    in-out property <bool> follow: true;
+    in-out property <int> shown-suite: -1;
+    in-out property <int> shown-failures: -1;
+    callback changed-suite();
+    callback run();
+    callback quit();
+
+    property <Row> shown: rows[current];
+    property <length> card: 148px;
+    property <length> line: 88px;
+
+    VerticalLayout {
+        padding: 56px;
+        spacing: 36px;
+
+        HorizontalLayout {
+            height: 64px;
+            spacing: 24px;
+            Text {
+                text: "Bionic tests";
+                color: Theme.text;
+                font-size: 48px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.message;
+                color: Theme.bad;
+                font-size: 26px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: root.time;
+                color: Theme.muted;
+                font-size: 30px;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Badge { state: root.overall; }
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 40px;
+
+            suites := Flickable {
+                width: 620px;
+                interactive: false;
+                content-height: rows.length * (root.card + 16px);
+                content-y: max(min(0px, self.height - self.content-height), min(0px, self.height / 2 - root.card / 2 - root.current * (root.card + 16px)));
+                for row[index] in root.rows: Rectangle {
+                    x: 0px;
+                    y: index * (root.card + 16px);
+                    width: suites.width;
+                    height: root.card;
+                    border-radius: 16px;
+                    border-width: index == root.current ? 3px : 0px;
+                    border-color: Theme.accent;
+                    background: index == root.current ? Theme.selected : Theme.panel;
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 14px;
+                        HorizontalLayout {
+                            spacing: 16px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: row.name;
+                                color: Theme.text;
+                                font-size: 32px;
+                                font-weight: 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Badge { state: row.state; }
+                        }
+                        Progress {
+                            height: 8px;
+                            result: row;
+                        }
+                        Text {
+                            text: row.state == State.waiting ? ""
+                                : row.state == State.running ? (row.passed + row.failed + row.skipped) + (row.passed + row.failed + row.skipped < row.total ? " of " + row.total : "") + " tests, " + row.time
+                                : row.passed + " passed, " + row.failed + " failed, " + row.skipped + " skipped, " + row.time;
+                            overflow: elide;
+                            color: Theme.muted;
+                            font-size: 22px;
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 24px;
+                HorizontalLayout {
+                    spacing: 20px;
+                    Tile { label: "Passed"; value: root.shown.passed; tint: root.shown.passed > 0 ? Theme.good : Theme.text; }
+                    Tile { label: "Failed"; value: root.shown.failed; tint: root.shown.failed > 0 ? Theme.bad : Theme.text; }
+                    Tile { label: "Skipped"; value: root.shown.skipped; tint: root.shown.skipped > 0 ? Theme.skip : Theme.text; }
+                    Tile { label: "Time"; value: root.shown.time; }
+                }
+                Text {
+                    text: root.shown.state == State.running ? "Last test: " + root.shown.last
+                        : root.shown.state == State.waiting ? "This suite did not start yet."
+                        : "The suite ended with " + (root.shown.status == "" ? "no result" : root.shown.status) + ".";
+                    color: Theme.muted;
+                    font-size: 26px;
+                    overflow: elide;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.panel;
+                    border-radius: 16px;
+                    clip: true;
+                    if root.failures.length == 0: Text {
+                        text: root.shown.state == State.passed ? "All tests passed" : "No failed tests";
+                        color: root.shown.state == State.passed ? Theme.good : Theme.muted;
+                        font-size: 32px;
+                    }
+                    if root.failures.length > 0: VerticalLayout {
+                        padding: 24px;
+                        padding-bottom: 0px;
+                        spacing: 12px;
+                        Text {
+                            text: "Failed tests";
+                            color: Theme.text;
+                            font-size: 28px;
+                            font-weight: 600;
+                        }
+                        list := Flickable {
+                            interactive: false;
+                            content-width: self.width;
+                            content-height: root.failures.length * root.line;
+                            content-y: -scope.first * root.line;
+                            // Only the visible rows exist, because a suite can have hundreds of failures.
+                            for slot in 12: Rectangle {
+                                property <int> index: scope.first + slot;
+                                property <FailureRow> failure: root.failures[self.index];
+                                visible: self.index < root.failures.length;
+                                y: self.index * root.line;
+                                width: list.width;
+                                height: root.line;
+                                Rectangle {
+                                    x: 0px;
+                                    y: 12px;
+                                    width: 5px;
+                                    height: parent.height - 24px;
+                                    border-radius: 2px;
+                                    background: Theme.bad;
+                                }
+                                Text {
+                                    x: 22px;
+                                    y: 10px;
+                                    width: parent.width - 22px;
+                                    text: failure.name;
+                                    color: Theme.text;
+                                    font-size: 26px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    x: 22px;
+                                    y: 46px;
+                                    width: parent.width - 22px;
+                                    text: failure.reason;
+                                    color: Theme.muted;
+                                    font-size: 21px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            height: 32px;
+            Text {
+                text: root.overall == State.running ? "Up and Down: suite     Left and Right: failed tests     Back: close"
+                    : "Up and Down: suite     Left and Right: failed tests     OK: run again     Back: close";
+                color: Theme.muted;
+                font-size: 24px;
+            }
+        }
+    }
+
+    scope := FocusScope {
+        property <int> first: 0;
+        property <int> page: 5;
+        function select(index: int) {
+            if (index >= 0 && index < root.rows.length) {
+                root.follow = false;
+                root.current = index;
+                self.first = 0;
+                root.changed-suite();
+            }
+        }
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) {
+                self.select(root.current - 1);
+            } else if (event.text == Key.DownArrow) {
+                self.select(root.current + 1);
+            } else if (event.text == Key.RightArrow) {
+                if (self.first + self.page < root.failures.length) {
+                    self.first += self.page;
+                }
+            } else if (event.text == Key.LeftArrow) {
+                self.first = max(0, self.first - self.page);
+            } else if (event.text == Key.Return) {
+                self.first = 0;
+                root.run();
+            } else if (event.text == Key.Escape) {
+                root.quit();
+            } else {
+                return reject;
+            }
+            accept
+        }
+    }
+}

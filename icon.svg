@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
+  <title>TizenForge · bionic-translation</title>
+  <rect rx="12" width="64" height="64" fill="#16181C"/>
+  <g fill="#FF591A">
+    <path fill-rule="evenodd" d="M7 20Q7 14 13 14H32L24 24H17V40H24L16 50H13Q7 50 7 44Z M57 44Q57 50 51 50H32L40 40H47V24H40L48 14H51Q57 14 57 20Z M22 37L30 27H42L34 37Z"/>
+  </g>
+</svg>

@@ -29,6 +29,8 @@
 #ifndef _LINKER_H_
 #define _LINKER_H_
 
+#include <sys/types.h>
+#include <time.h>
 #include <elf.h>
 #include <link.h>
 #include <stdbool.h>
@@ -36,6 +38,15 @@
 #include <unistd.h>
 
 #include "linker_tls.h"
+
+// glibc added DT_RELR to elf.h in 2.36.
+#ifndef DT_RELR
+#define DT_RELRSZ 35
+#define DT_RELR 36
+#define DT_RELRENT 37
+typedef Elf32_Word Elf32_Relr;
+typedef Elf64_Xword Elf64_Relr;
+#endif
 
 #define likely(expr)   __builtin_expect((bool)expr, 1)
 #define unlikely(expr) __builtin_expect((bool)expr, 0)
@@ -137,12 +148,11 @@ struct r_debug
 typedef struct soinfo soinfo;
 
 #define FLAG_LINKED	0x00000001
-#define FLAG_ERROR	0x00000002
-#define FLAG_EXE	0x00000004 // The main executable
-#define FLAG_LINKER	0x00000010 // The linker itself
 #define FLAG_GNU_HASH   0x00000040 // uses gnu hash
 
 #define SOINFO_NAME_LEN 512
+
+#define SO_MAX 512
 
 struct symbol_name {
 	const char *name;
@@ -150,12 +160,26 @@ struct symbol_name {
 	bool has_gnu_hash;
 	uint32_t sysv_hash;
 	uint32_t gnu_hash;
+	const char *version; // NULL for the default version
+	uint32_t version_hash;
+};
+
+struct soinfo_list {
+	soinfo **items;
+	size_t count;
+	size_t capacity;
 };
 
 struct tls_index_list {
 	struct tls_index_list *next;
 	struct tls_index index;
 };
+
+struct android_namespace_t;
+
+typedef void (*constructor_t)(int argc, char **argv, char **envp);
+
+typedef void (*cfi_check_t)(uint64_t type, void *pointer, void *data);
 
 struct soinfo {
 	const char name[SOINFO_NAME_LEN];
@@ -168,9 +192,6 @@ struct soinfo {
 	uint32_t unused; // DO NOT USE, maintained for compatibility.
 
 	ElfW(Dyn) *dynamic;
-
-	uint32_t wrprotect_start;
-	uint32_t wrprotect_end;
 
 	soinfo *next;
 	uint32_t flags;
@@ -210,15 +231,12 @@ struct soinfo {
 	ElfW(Relr)* relr_;
 	size_t relr_count_;
 
-	intptr_t *preinit_array;
-	size_t preinit_array_count;
-
 	intptr_t *init_array;
 	size_t init_array_count;
 	intptr_t *fini_array;
 	size_t fini_array_count;
 
-	void (*init_func)(void);
+	constructor_t init_func;
 	void (*fini_func)(void);
 
 #if defined(__arm__)
@@ -239,14 +257,81 @@ struct soinfo {
 	ElfW(Addr) gnu_relro_start;
 	unsigned gnu_relro_len;
 
+	/* the code of a segment that maps its other pages from the file, or 0 */
+	ElfW(Addr) code_start;
+	ElfW(Addr) code_end;
+
 	/* apkenv stuff */
 	char fullpath[SOINFO_NAME_LEN];
-	size_t tls_slot_id;
+	size_t tls_module_id; // 0 without PT_TLS
 
 	struct tls_index_list *tls_index_list;
+
+	dev_t file_device;
+	ino_t file_inode;
+	off_t file_size;
+	struct timespec file_time;
+	off64_t file_offset;
+
+	const char *soname;
+	const char *runpath;
+	const ElfW(Versym) *versym;
+	const char *verdef;
+	size_t verdef_count;
+	const char *verneed;
+	size_t verneed_count;
+
+	struct soinfo_list children;
+	struct soinfo_list parents;
+	soinfo *group_root; // the library of the dlopen call that loaded this one, with the references of the group
+	uint32_t rtld_flags;
+	uint32_t walk;
+	bool symbolic;
+	bool in_global_group;
+	bool is_program;
+	intptr_t *preinit_array; // only a program has it
+	size_t preinit_array_count;
+	cfi_check_t cfi_check;
+	bool mapped_by_caller;
+
+	struct android_namespace_t *primary_namespace;
+	struct android_namespace_t **secondary_namespaces; // it also sees the library, but not the dependencies
+	size_t secondary_namespace_count;
 };
 
+#define ANDROID_DLEXT_RESERVED_ADDRESS 0x1
+#define ANDROID_DLEXT_RESERVED_ADDRESS_HINT 0x2
+#define ANDROID_DLEXT_WRITE_RELRO 0x4
+#define ANDROID_DLEXT_USE_RELRO 0x8
+#define ANDROID_DLEXT_USE_LIBRARY_FD 0x10
+#define ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET 0x20
+#define ANDROID_DLEXT_FORCE_LOAD 0x40
+#define ANDROID_DLEXT_USE_NAMESPACE 0x200
+#define ANDROID_DLEXT_RESERVED_ADDRESS_RECURSIVE 0x400
+#define ANDROID_DLEXT_VALID_FLAG_BITS 0x67f
+
+#define ANDROID_NAMESPACE_TYPE_ISOLATED 1
+#define ANDROID_NAMESPACE_TYPE_SHARED 2
+#define ANDROID_NAMESPACE_TYPE_EXEMPT_LIST_ENABLED 0x08000000
+#define ANDROID_NAMESPACE_TYPE_ALSO_USED_AS_ANONYMOUS 0x10000000
+
+struct android_dlextinfo {
+	uint64_t flags;
+	void *reserved_addr;
+	size_t reserved_size;
+	int relro_fd;
+	int library_fd;
+	off64_t library_fd_offset;
+	struct android_namespace_t *library_namespace;
+};
+
+/* 0 if the application did not set it. The loader then also accepts the libraries that only old applications can use. */
+extern int apkenv_target_sdk_version;
+
 extern soinfo apkenv_libdl_info;
+
+/* An Android program must not print the notices of this linker. */
+extern bool apkenv_is_quiet;
 
 #ifndef DT_INIT_ARRAY
 #define DT_INIT_ARRAY 25
@@ -264,22 +349,28 @@ extern soinfo apkenv_libdl_info;
 #define DT_FINI_ARRAYSZ 28
 #endif
 
-#ifndef DT_PREINIT_ARRAY
-#define DT_PREINIT_ARRAY 32
-#endif
-
-#ifndef DT_PREINIT_ARRAYSZ
-#define DT_PREINIT_ARRAYSZ 33
-#endif
-
-soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_flags, void **glibc_handle);
-unsigned apkenv_unload_library(soinfo *si);
-ElfW(Sym) *apkenv_lookup_in_library(soinfo **found, const char *name);
-ElfW(Sym) *apkenv_lookup(const char *name, soinfo **found, soinfo *start);
+extern struct android_namespace_t apkenv_default_namespace;
+extern struct android_namespace_t *apkenv_anonymous_namespace;
+struct android_namespace_t *apkenv_create_namespace(const char *name, const char *ld_path, const char *default_path, uint64_t type,
+						    const char *permitted_path, struct android_namespace_t *parent);
+bool apkenv_link_namespaces(struct android_namespace_t *from, struct android_namespace_t *to, const char *sonames);
+bool apkenv_link_namespaces_all(struct android_namespace_t *from, struct android_namespace_t *to);
+bool apkenv_init_anonymous_namespace(const char *sonames, const char *library_path);
+soinfo *apkenv_load(const char *name, int flags, soinfo *caller, struct android_namespace_t *ns, const struct android_dlextinfo *ext, void **host_handle);
+void apkenv_unload(soinfo *si);
+uint32_t apkenv_sysvhash_of(const char *name);
+ElfW(Sym) *apkenv_lookup_in_library(soinfo **found, struct symbol_name *symbol);
+ElfW(Sym) *apkenv_lookup(struct symbol_name *symbol, soinfo **found, soinfo *caller, bool next);
+ElfW(Addr) apkenv_symbol_address(const soinfo *si, const ElfW(Sym) *sym);
+bool apkenv_is_stale_handle(const void *handle);
+extern bool apkenv_has_cfi_library;
 soinfo *apkenv_find_containing_library(const void *addr);
+soinfo *apkenv_find_library_at(const void *addr);
 ElfW(Sym) *apkenv_find_containing_symbol(const void *addr, soinfo *si);
+void *apkenv_lookup_wrapper(void *handle, const char *name);
 const char *apkenv_linker_get_error(void);
 void apkenv_call_constructors_recursive(soinfo *si);
+void apkenv_set_program_arguments(int argc, char **argv);
 
 #if defined(__arm__)
 typedef long unsigned int *_Unwind_Ptr;
@@ -288,9 +379,11 @@ _Unwind_Ptr apkenv_dl_unwind_find_exidx(_Unwind_Ptr pc, int *pcount);
 int apkenv_dl_iterate_phdr(int (*cb)(struct dl_phdr_info *, size_t, void *), void *);
 #endif
 
-void apkenv_notify_gdb_of_libraries(void);
 int apkenv_add_sopath(const char *path);
 
 bool do_we_have_this_handle(void *handle);
+
+void apkenv_lock(void);
+void apkenv_unlock(void);
 
 #endif

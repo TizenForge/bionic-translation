@@ -49,7 +49,7 @@ static void process_cfg_line(struct override_map *map, char *line, size_t len, c
 static void read_cfg_file(struct override_map *map, char *path)
 {
 	char *line = NULL;
-	size_t line_len;
+	size_t line_len = 0;
 	int linenum = 1;
 
 	FILE *cfg = fopen(path, "r");
@@ -60,27 +60,31 @@ static void read_cfg_file(struct override_map *map, char *path)
 
 	while(getline(&line, &line_len, cfg) > 0) {
 		process_cfg_line(map, line, line_len, path, linenum++);
-		free(line);
-		line = NULL;
 	}
 
+	free(line);
 	fclose(cfg);
 }
 
 void read_cfg_dir(struct override_map *map, char *cfg_dir_path)
 {
-	struct dirent *entry;
+	struct dirent **entries;
 
-	DIR *cfg_dir = opendir(cfg_dir_path);
-	if(!cfg_dir)
+	// the first entry for a library wins, so the order must not depend on the file system
+	int count = scandir(cfg_dir_path, &entries, NULL, alphasort);
+	if(count < 0)
 		return;
 
-	while(entry = readdir(cfg_dir)) {
-		if(!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
-			continue;
+	for(int i = 0; i < count; i++) {
+		const char *name = entries[i]->d_name;
 
-		char *full_path = malloc(strlen(cfg_dir_path) + 1 + strlen(entry->d_name) + 1); // +1 for /, +1 for NUL
-		sprintf(full_path, "%s/%s", cfg_dir_path, entry->d_name);
-		read_cfg_file(map, full_path);
+		if(strcmp(name, ".") && strcmp(name, "..")) {
+			char *full_path = malloc(strlen(cfg_dir_path) + 1 + strlen(name) + 1); // +1 for /, +1 for NUL
+			sprintf(full_path, "%s/%s", cfg_dir_path, name);
+			read_cfg_file(map, full_path);
+			free(full_path);
+		}
+		free(entries[i]);
 	}
+	free(entries);
 }

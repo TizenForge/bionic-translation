@@ -63,12 +63,18 @@
  * corruption when the linker uses printf().
  */
 #if LINKER_DEBUG
+#include <stdbool.h>
 #include "linker_format.h"
 extern int apkenv_debug_verbosity;
+extern bool apkenv_is_quiet;
 #if LINKER_DEBUG_TO_LOG
 extern int android_log_printf(int, const char *, const char *, ...);
-#define _PRINTVF(v, x...)					 \
-		android_log_printf((v), "[bionic_linker]", x);
+/* liblog formats a message before it discards it, so the messages below WARN need LINKER_VERBOSE */
+#define _PRINTVF(v, x...)                                          \
+	do {                                                       \
+		if (((v) >= 5 && !apkenv_is_quiet) || apkenv_debug_verbosity) \
+			android_log_printf((v), "[bionic_linker]", x); \
+	} while (0)
 #else /* !LINKER_DEBUG_TO_LOG */
 #define _PRINTVF(v, x...)                      \
 	do {                                      \
@@ -85,12 +91,8 @@ extern int android_log_printf(int, const char *, const char *, ...);
 #define PRINT(x...) _PRINTVF(2, x)
 #define INFO(x...)  _PRINTVF(2, x)
 #define TRACE(x...) _PRINTVF(2, x)
-#define WARN(x...) \
-	_PRINTVF(5, "%s:%d| WARNING: ", __FILE__, __LINE__); \
-	_PRINTVF(5, x)
-#define ERROR(x...) \
-	_PRINTVF(6, "%s:%d| ERROR: ", __FILE__, __LINE__); \
-	_PRINTVF(6, x)
+#define WARN(fmt, x...)	 _PRINTVF(5, "%s:%d| WARNING: " fmt, __FILE__, __LINE__, ##x)
+#define ERROR(fmt, x...) _PRINTVF(6, "%s:%d| ERROR: " fmt, __FILE__, __LINE__, ##x)
 
 #if TRACE_DEBUG
 #define DEBUG(x...) _PRINTVF(3, x)

@@ -8,12 +8,16 @@ tests that can be used to verify we did so correctly.
 
 ### regression testing
 
-In `expected_to_pass`, we collect the names of tests that currently work, so that we can test
-for breakages in the CI.
+With glibc on x86_64 and arm, `meson test` runs the complete suite. Each test must pass, or `cts_skips.txt` must name it.
 
-The lists are split between glibc/musl, and further between x86_64/x86/aarch64. This reflects
-the current state of things, but over time we would like to get to a point where every test
-that passes passes in all environments.
+`cts_skips.txt` contains the tests that cannot pass, the conditions for each skip and the reason. The test runner reports
+these tests as SKIPPED and prints the reason. A skipped test is not a passed test. Add a test only if neither the shim nor
+the test environment can be corrected, or if the correction costs more than it gives. Give the proof in the reason.
+
+To run the skipped tests too, set `CTS_SKIPS` to an empty value.
+
+The other platforms run only the tests of the lists in `expected_to_pass`. The lists are split between glibc and musl,
+and between x86_64, x86, aarch64 and arm. These lists contain older results.
 
 ### false negatives
 
@@ -33,20 +37,21 @@ not been listed as passing, in which case we should remove it from the list.
 Some tests may not deterministically pass or fail. Keep this in mind in case you happen to discover
 such.
 
-### notes
+### bugs of Android 12
 
-As a result of using tests from the android 16 tag, we hit some "fun" issues that we won't need
-to deal with for a while when running real world apps which generally target older android versions
-and can't afford to enable all the shiny new features.
+The target is Android 12 (API level 31). Do not use the suite of another version, because its tests demand other results.
 
-For example, on aarch64, Shadow Call Stack is enabled for the libcxx statically linked into the test
-suite. By sheer luck, we are able to work around the issues this causes, other than the inability
-to output an xml, because the crashes caused by the libcxx assuming everything in the whole process
-was compiled with `--ffixed-18` seem to mainly happen in destructors, which we can skip with a hack.
+Android 12 also has bugs, and its suite demands some of them. `cts_skips.txt` names these tests with the reason. The shim
+has the correct behaviour there.
 
 ## running tests locally
 
-First, make sure the submodule is checked out.
+First, download the suite of Android 12, which is the version that the shim reports:
+
+`tests/fetch_cts.py tests/CtsBionicTestCases`
+
+For ARM, the script also gets seven libraries from a system image of Android 12, which needs a download of 319 MB. One test
+examines the ELF tables of these files. Its result shows that the files are correct and shows nothing about the shim.
 
 Then, from your builddir:
 
@@ -54,6 +59,23 @@ Then, from your builddir:
 
 Add `GDB=1` to the envs if you wish to run under gdb. (note: make sure to only specify a single test
 in the filter when running under gdb)
+
+Some tests need a file that the first process of Android writes, the program `run-as` of Android, or the user number 0. `meson test` supplies them. [docs/testing.md](../docs/testing.md#tests-without-meson) tells how to supply them without Meson.
+
+## running tests on a Samsung TV
+
+`tests/tv` is an application package for Tizen. It contains the CTS, `pthread_wait`, `libc_abi` and `linker`.
+The TV needs the same access that `tizenforge` needs. `run.py` also connects to the TV as `root` over SSH. Enter these commands in the root of the repository:
+
+```sh
+export TV_HOST=<address of the TV>
+tests/tv/run.py                                          # all suites
+tests/tv/run.py linker "cts:time --gtest_filter=time.*"  # selected suites with a label and options
+tests/tv/run.py --report                                 # the summary of the last run, without the TV
+```
+
+[docs/testing.md](../docs/testing.md) describes the other native modules of the CTS, all options and suites of `run.py`, and the limits of the TV.
+The results on the TV are in [docs/investigation.md](../docs/investigation.md#results-on-the-tv).
 
 ### what to do when you're trying to make an app work in ATL
 
@@ -68,6 +90,6 @@ for known differences between that function's behavior in glibc/musl and bionic.
 a wrapper, it may be implemented incorrectly (either in general or it just fails to account for some
 difference between glibc/musl or 64/32 bit or x86/aarch64).
 
-- If you have successfully fixed something and now tests pass which didn't pass before, add them
-to `expected_to_pass/common.txt`. Run `meson test` to check for regressions. If you can't trivially
+- If you have successfully fixed something and now tests pass which didn't pass before, remove them
+from `cts_skips.txt` and add them to `expected_to_pass/common.txt`. Run `meson test` to check for regressions. If you can't trivially
 check in other environments, just make the MR and let the CI do that for you.

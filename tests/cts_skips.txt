@@ -1,0 +1,81 @@
+# The tests that cannot pass here. A skipped test is not a passed test.
+#
+# test_runner reads this file if the variable CTS_SKIPS contains its path. It reports each test below as SKIPPED with the
+# reason. The comment block directly above a group of tests is the reason. Add a test only if neither the shim nor the test
+# environment can be corrected, or if the correction costs more than it gives. Name the proof.
+#
+# Conditions after a name limit the skip, and all conditions of a line must be true. Several lines for a test mean "or".
+#   arm, x86_64           the architecture
+#   qemu                  QEMU runs this process
+#   tizen                 the system is a Samsung TV
+#   root                  the user number is 0
+#   ambiguous_bias        a prelinked library has the load bias zero or the load bias of another library
+#   !condition            the opposite
+
+# This is a bug of Android 12. C11 7.28.1.1 demands the length of the character for the first call and -3 for the second
+# surrogate. Google corrected it later: https://issuetracker.google.com/289419882. The shim has the correct behavior.
+uchar.mbrtoc16_incomplete
+uchar.mbrtoc16_surrogate
+
+# This is a bug of Android 12. C11 7.29.6.3 demands -2 for a length of zero, and the tests of Android 16 demand it too.
+# The shim has the correct behavior.
+uchar.mbrtoc16_zero_len
+uchar.mbrtoc32
+wchar.mbrlen
+wchar.mbrtowc
+wchar.mbtowc
+
+# UEP of the TV refuses code from a file without a signature of Samsung, and bash refuses such a script. The first test needs
+# the code of a library at the path of its file. The others start a script that they write. proofs/uep.c shows both without
+# the shim. These tests pass as the normal user.
+dlext.ns_anonymous tizen root
+unistd.execvpe_ENOEXEC tizen root
+unistd_nofortify.execvpe_ENOEXEC tizen root
+
+# The test finds a library by its load bias, and demands that no bias is zero and that each bias is unique. Samsung prelinks
+# its libraries, so a file starts at an address such as 0x43390000. The bias is the difference between the real address and
+# that address, and it can be zero or equal for two libraries. The runner prints the libraries. 68 of 185 processes of a TV
+# have an equal bias without the shim, see docs/investigation.md. The shim reports the correct values, which debuggers need.
+link.r_debug ambiguous_bias
+
+# QEMU does not behave as a kernel here. proofs/qemu.c makes the same system calls without the shim and names the tests for
+# each one. It finds no difference on a computer and a difference for each call with QEMU.
+PtraceResumptionTest.seize qemu
+PtraceResumptionTest.seize_interrupt qemu
+PtraceResumptionTest.seize_interrupt_cont qemu
+PtraceResumptionTest.smoke qemu
+PtraceResumptionTest.zombie_seize qemu
+PtraceResumptionTest.zombie_seize_interrupt qemu
+PtraceResumptionTest.zombie_seize_interrupt_cont qemu
+dlfcn.dlclose_unload qemu
+link.r_debug qemu
+pthread.pthread_attr_getstack__main_thread qemu
+pthread.pthread_mutex_pi_wakeup qemu
+sched.clone qemu
+signal.sigaction_filter qemu
+signal.sigaction64_filter qemu
+pthread.pthread_create__mmap_failures qemu
+sys_mman.mmap_PTRDIFF_MAX qemu
+sys_mman.mremap_PTRDIFF_MAX qemu
+sys_msg.msgctl_failure qemu
+sys_msg.msgrcv_failure qemu
+sys_sem.semop_failure qemu
+sys_sem.semtimedop_failure qemu
+sys_shm.shmctl_failure qemu
+sys_socket.recvmmsg_error qemu
+sys_socket.sendmmsg_error qemu
+sys_sysinfo.smoke qemu
+unistd.brk_ENOMEM qemu
+unistd.sysconf_SC_ARG_MAX qemu
+unistd_nofortify.brk_ENOMEM qemu
+unistd_nofortify.sysconf_SC_ARG_MAX qemu
+spawn.posix_spawn_POSIX_SPAWN_SETSIGDEF qemu
+spawn.posix_spawn_POSIX_SPAWN_SETSIGMASK qemu
+pthread.run_on_all_threads qemu
+sys_ptrace.hardware_breakpoint qemu
+sys_ptrace.watchpoint_imprecise qemu
+sys_ptrace.watchpoint_stress qemu
+
+# 32-bit glibc aligns the memory of malloc to 8 bytes, and the test demands 16. The correction makes malloc slower, see
+# docs/investigation.md, and no examined application needs it.
+malloc.align_check arm

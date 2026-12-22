@@ -1,0 +1,4 @@
+pthread_wait
+libc_abi
+linker
+cts --gtest_color=no -j4

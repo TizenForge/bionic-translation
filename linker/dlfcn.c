@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include <gelf.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,9 +25,7 @@
 
 #include "config.h"
 #include "linker.h"
-#include "linker_format.h"
 
-#include "../wrapper/verbose.h"
 #include "../wrapper/wrapper.h"
 #include "linker_debug.h"
 
@@ -34,23 +33,8 @@
 
 /* This file hijacks the symbols stubbed out in libdl.so. */
 
-#define DL_SUCCESS		      0
-#define DL_ERR_CANNOT_LOAD_LIBRARY    1
-#define DL_ERR_INVALID_LIBRARY_HANDLE 2
-#define DL_ERR_BAD_SYMBOL_NAME	      3
-#define DL_ERR_SYMBOL_NOT_FOUND	      4
-#define DL_ERR_SYMBOL_NOT_GLOBAL      5
-
-static char dl_err_buf[1024];
-static const char *dl_err_str;
-
-static const char *dl_errors[] = {
-    [DL_ERR_CANNOT_LOAD_LIBRARY] = "Cannot load library",
-    [DL_ERR_INVALID_LIBRARY_HANDLE] = "Invalid library handle",
-    [DL_ERR_BAD_SYMBOL_NAME] = "Invalid symbol name",
-    [DL_ERR_SYMBOL_NOT_FOUND] = "Symbol not found",
-    [DL_ERR_SYMBOL_NOT_GLOBAL] = "Symbol is not global",
-};
+static __thread char dl_err_buf[512];
+static __thread const char *dl_err_str;
 
 #ifndef PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
 /* Assume musl */
@@ -59,49 +43,166 @@ static const char *dl_errors[] = {
 
 static pthread_mutex_t apkenv_dl_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
-static void set_dlerror(int err)
+void apkenv_lock(void)
 {
-	format_buffer(dl_err_buf, sizeof(dl_err_buf), "%s: %s", dl_errors[err],
-		      apkenv_linker_get_error());
-	dl_err_str = (const char *)&dl_err_buf[0];
+	pthread_mutex_lock(&apkenv_dl_lock);
+}
+
+void apkenv_unlock(void)
+{
+	pthread_mutex_unlock(&apkenv_dl_lock);
+}
+
+static void __attribute__((format(printf, 1, 2))) set_dlerror(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(dl_err_buf, sizeof(dl_err_buf), fmt, ap);
+	va_end(ap);
+	dl_err_str = dl_err_buf;
+}
+
+#ifndef __LP64__
+/* 32-bit bionic has 0 for RTLD_NOW and 2 for RTLD_GLOBAL. Host code, such as ART, uses the host values. */
+static int host_flags(int flags, const soinfo *caller)
+{
+	if (!caller)
+		return flags;
+	return (flags & ~2) | (flags & 2 ? RTLD_GLOBAL : 0) | (flags & RTLD_LAZY ? 0 : RTLD_NOW);
+}
+#else
+#define host_flags(flags, caller) (flags)
+#endif
+
+/* An old application can use the handle as a pointer. Android gives other applications an odd value. */
+static void *to_handle(soinfo *si)
+{
+	const bool is_old = apkenv_target_sdk_version && apkenv_target_sdk_version < 24;
+	return is_old ? (void *)si : (void *)((uintptr_t)si | 1);
+}
+
+static void *from_handle(void *handle)
+{
+	void *si = (void *)((uintptr_t)handle & ~(uintptr_t)1);
+	return do_we_have_this_handle(si) || apkenv_is_stale_handle(si) ? si : handle;
+}
+
+/* Code in anonymous memory has no library. */
+static struct android_namespace_t *namespace_of(const void *caller)
+{
+	const soinfo *si = apkenv_find_containing_library(caller);
+	Dl_info info;
+	if (si)
+		return si->primary_namespace;
+	return dladdr(caller, &info) ? &apkenv_default_namespace : apkenv_anonymous_namespace;
+}
+
+static void *open_library(const char *filename, int flags, const struct android_dlextinfo *info, const void *caller)
+{
+	const uint64_t ext_flags = info ? info->flags : 0;
+	void *handle = NULL;
+
+	if (flags & ~(RTLD_NOW | RTLD_LAZY | RTLD_LOCAL | RTLD_GLOBAL | RTLD_NODELETE | RTLD_NOLOAD)) {
+		set_dlerror("dlopen failed: invalid flags to dlopen: %x", flags);
+		return NULL;
+	}
+	if (ext_flags & ~(uint64_t)ANDROID_DLEXT_VALID_FLAG_BITS) {
+		set_dlerror("dlopen failed: invalid extended flags to android_dlopen_ext: 0x%llx", (unsigned long long)ext_flags);
+		return NULL;
+	}
+	if ((ext_flags & (ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET)) == ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET) {
+		set_dlerror("dlopen failed: invalid extended flag combination (ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET without "
+			    "ANDROID_DLEXT_USE_LIBRARY_FD): 0x%llx", (unsigned long long)ext_flags);
+		return NULL;
+	}
+	if ((ext_flags & ANDROID_DLEXT_USE_NAMESPACE) && !info->library_namespace) {
+		set_dlerror("dlopen failed: ANDROID_DLEXT_USE_NAMESPACE is set but extinfo->library_namespace is null");
+		return NULL;
+	}
+	if (!filename)
+		return dlopen(NULL, RTLD_NOW);
+
+	apkenv_lock();
+	soinfo *needed_by = apkenv_find_containing_library(caller);
+	struct android_namespace_t *ns = ext_flags & ANDROID_DLEXT_USE_NAMESPACE ? info->library_namespace : namespace_of(caller);
+	soinfo *si = apkenv_load(filename, host_flags(flags, needed_by), needed_by, ns, info, &handle);
+	if (si) {
+		apkenv_call_constructors_recursive(si);
+		/* A program that opens its own file gets the handle of the main program. */
+		handle = si->is_program && si == needed_by ? dlopen(NULL, RTLD_NOW) : to_handle(si);
+	} else if (!handle) {
+		set_dlerror("dlopen failed: %s", apkenv_linker_get_error());
+	}
+	apkenv_unlock();
+	return handle;
 }
 
 void *bionic_dlopen(const char *filename, int flag)
 {
-//	verbose("%s (%d)", filename, flag);
-	soinfo *ret;
-	pthread_mutex_lock(&apkenv_dl_lock);
-	void *glibc_handle = NULL;
-	ret = apkenv_find_library(filename, true, flag, &glibc_handle); // flag only used for glibc dlopen
-
-	if (ret) {
-		apkenv_call_constructors_recursive(ret);
-		ret->refcount++;
-	} else if (glibc_handle) {
-		ret = glibc_handle;
-	} else {
-		set_dlerror(DL_ERR_CANNOT_LOAD_LIBRARY);
-	}
-	pthread_mutex_unlock(&apkenv_dl_lock);
-	return ret;
+	return open_library(filename, flag, NULL, __builtin_return_address(0));
 }
-
-struct android_dlextinfo {
-	uint64_t flags;
-	void*   reserved_addr;
-	size_t  reserved_size;
-	int     relro_fd;
-	int     library_fd;
-	off64_t library_fd_offset;
-	struct android_namespace_t* library_namespace;
-};
 
 void *bionic_android_dlopen_ext(const char *filename, int flags, const struct android_dlextinfo *info)
 {
-	if (info) {
-		fprintf(stderr, "ERROR: android_dlopen_ext with android_dlextinfo not implemented\n");
-	}
-	return bionic_dlopen(filename, flags);
+	return open_library(filename, flags, info, __builtin_return_address(0));
+}
+
+struct android_namespace_t *bionic_android_create_namespace(const char *name, const char *ld_library_path, const char *default_library_path,
+							    uint64_t type, const char *permitted_when_isolated_path, struct android_namespace_t *parent)
+{
+	apkenv_lock();
+	struct android_namespace_t *ns = apkenv_create_namespace(name, ld_library_path, default_library_path, type, permitted_when_isolated_path,
+								 parent ? parent : namespace_of(__builtin_return_address(0)));
+	apkenv_unlock();
+	return ns;
+}
+
+static bool check_namespace_result(const char *function, bool result)
+{
+	if (!result)
+		set_dlerror("%s failed: %s", function, apkenv_linker_get_error());
+	apkenv_unlock();
+	return result;
+}
+
+bool bionic_android_link_namespaces(struct android_namespace_t *from, struct android_namespace_t *to, const char *shared_libs_sonames)
+{
+	apkenv_lock();
+	return check_namespace_result("android_link_namespaces", apkenv_link_namespaces(from, to, shared_libs_sonames));
+}
+
+bool bionic___loader_android_link_namespaces_all_libs(struct android_namespace_t *from, struct android_namespace_t *to)
+{
+	apkenv_lock();
+	return check_namespace_result("android_link_namespaces_all_libs", apkenv_link_namespaces_all(from, to));
+}
+
+bool bionic_android_init_anonymous_namespace(const char *shared_libs_sonames, const char *library_search_path)
+{
+	apkenv_lock();
+	return check_namespace_result("android_init_anonymous_namespace", apkenv_init_anonymous_namespace(shared_libs_sonames, library_search_path));
+}
+
+/* Without an ld.config.txt, only the default namespace has a name. */
+struct android_namespace_t *bionic_android_get_exported_namespace(const char *name)
+{
+	return name && !strcmp(name, "default") ? &apkenv_default_namespace : NULL;
+}
+
+/* The linker keeps no warning for the user interface. */
+void bionic_android_dlwarning(void *obj, void (*callback)(void *obj, const char *message))
+{
+	callback(obj, NULL);
+}
+
+int bionic_android_get_application_target_sdk_version(void)
+{
+	return apkenv_target_sdk_version ? apkenv_target_sdk_version : 31;
+}
+
+void bionic_android_set_application_target_sdk_version(int version)
+{
+	apkenv_target_sdk_version = version;
 }
 
 const char *bionic_dlerror(void)
@@ -111,93 +212,96 @@ const char *bionic_dlerror(void)
 	return (const char *)tmp;
 }
 
-enum {
-	WRAPPER_DYNHOOK,
-};
-
-#define MIN(a, b) (((a) < (b)) ? (a) : (b))
-
-void *bionic_dlsym(void *handle, const char *symbol)
+static bool is_main_program(void *handle)
 {
-	verbose("bionic_dlsym(%p, %s) called\n", handle, symbol);
+	static void *main_program;
+	if (!main_program)
+		main_program = dlopen(NULL, RTLD_NOW);
+	return handle == main_program;
+}
 
+static void *find_symbol(void *handle, struct symbol_name *symbol, const void *caller)
+{
+	const char *name = symbol->name;
 	soinfo *found;
 	ElfW(Sym) *sym;
-	unsigned bind;
-
-	pthread_mutex_lock(&apkenv_dl_lock);
-
-	if (unlikely(symbol == 0)) {
-		set_dlerror(DL_ERR_BAD_SYMBOL_NAME);
-		goto err;
-	}
-
-	char wrap_sym_name[1024] = {'b', 'i', 'o', 'n', 'i', 'c', '_'};
-	memcpy(wrap_sym_name + 7, symbol, MIN(sizeof(wrap_sym_name) - 7, strlen(symbol)));
-
-	/* technically for RTLD_NEXT / RTLD_DEFAULT we don't know, but it will be dealt with later */
-	bool is_this_our_handle = (handle == RTLD_NEXT || handle == RTLD_DEFAULT);
-	if(!is_this_our_handle)
-		is_this_our_handle = do_we_have_this_handle(handle);
-
-	if (!is_this_our_handle) { // if the handle is not our handle, we can probably just try calling glibc dlsym
-		if ((sym = dlsym(RTLD_DEFAULT, wrap_sym_name))) { // TODO: this is not ideal, we should probably translate all android system libary names to ..._android.so.0 and have those either be symlinks or small libs which depend on the actual lib and in addition implement bionic_ overrides
-			pthread_mutex_unlock(&apkenv_dl_lock);
-			verbose("system dlopen handle: found bionic_ version");
-			return wrapper_create(symbol, sym);
-		} else if ((sym = dlsym(handle, symbol))) {
-			pthread_mutex_unlock(&apkenv_dl_lock);
-			verbose("system dlopen handle: found system version");
-			return wrapper_create(symbol, sym);
-		}
-
-		/* it's not our handle, so unless it's a special value might as well bail now */
-		set_dlerror(DL_ERR_SYMBOL_NOT_FOUND);
-	}
+	void *addr;
 
 	/* allow overriding stuff even when the app specifies a particular .so; TODO: we should probably not do this */
-	if ((sym = dlsym(RTLD_DEFAULT, wrap_sym_name))) {
-		pthread_mutex_unlock(&apkenv_dl_lock);
-		verbose("RTLD_DEFAULT: found bionic_ version");
-		return wrapper_create(symbol, sym);
-	} else {
-		verbose("RTLD_DEFAULT: haven't found bionic_ nor system version; dlerror: >%s<", dlerror());
-	}
+	if ((addr = apkenv_lookup_wrapper(RTLD_DEFAULT, name)))
+		return wrapper_create(name, addr);
 
-	if (handle == RTLD_DEFAULT) {
-		sym = apkenv_lookup(symbol, &found, NULL);
-	} else if (handle == RTLD_NEXT) {
-		void *ret_addr = __builtin_return_address(0);
-		soinfo *si = apkenv_find_containing_library(ret_addr);
-
-		sym = NULL;
-		if (si && si->next) {
-			sym = apkenv_lookup(symbol, &found, si->next);
-		}
-	} else if (is_this_our_handle) {
+	const bool is_global = handle == RTLD_DEFAULT || handle == RTLD_NEXT || is_main_program(handle);
+	if (is_global) {
+		sym = apkenv_lookup(symbol, &found, apkenv_find_containing_library(caller), handle == RTLD_NEXT);
+	} else if (do_we_have_this_handle(handle)) {
 		found = (soinfo *)handle;
 		sym = apkenv_lookup_in_library(&found, symbol);
 	} else {
-		sym = 0;
+		// a host library that is open with RTLD_LOCAL has its wrappers outside the global scope
+		if (!(addr = apkenv_lookup_wrapper(handle, name)))
+			addr = dlsym(handle, name);
+		return addr ? wrapper_create(name, addr) : NULL;
 	}
 
-	if (likely(sym != 0)) {
-		bind = ELF32_ST_BIND(sym->st_info);
+	if (sym) {
+		if (GELF_ST_TYPE(sym->st_info) == STT_TLS)
+			return (void *)bionic___tls_get_addr(&(struct tls_index){ found->tls_module_id, sym->st_value });
+		return wrapper_create(name, (void *)(uintptr_t)apkenv_symbol_address(found, sym));
+	}
 
-		if (likely((bind == STB_GLOBAL) && (sym->st_shndx != 0))) {
-			intptr_t ret = sym->st_value + found->base;
-			pthread_mutex_unlock(&apkenv_dl_lock);
-			return wrapper_create((char *)symbol, (void *)ret);
-		}
+	/* the host libraries come after all the app libraries */
+	if (is_global && (addr = dlsym(RTLD_DEFAULT, name)))
+		return wrapper_create(name, addr);
 
-		set_dlerror(DL_ERR_SYMBOL_NOT_GLOBAL);
-	} else
-		set_dlerror(DL_ERR_SYMBOL_NOT_FOUND);
+	return NULL;
+}
 
-err:
-	verbose("symbol %s has not been hooked\n", symbol);
-	pthread_mutex_unlock(&apkenv_dl_lock);
-	return 0;
+static void *lookup_symbol(void *handle, const char *name, const char *version, const void *caller)
+{
+	struct symbol_name symbol = { .name = name, .version = version };
+#ifndef __LP64__
+	// 32-bit bionic has other values for these handles.
+	if (handle == (void *)0xffffffff) {
+		handle = RTLD_DEFAULT;
+	} else if (handle == (void *)0xfffffffe) {
+		handle = RTLD_NEXT;
+	} else if (!handle) {
+		set_dlerror("dlsym failed: library handle is null");
+		return NULL;
+	}
+#endif
+
+	if (!name) {
+		set_dlerror("dlsym failed: symbol name is null");
+		return NULL;
+	}
+	if (version)
+		symbol.version_hash = apkenv_sysvhash_of(version);
+
+	apkenv_lock();
+	handle = from_handle(handle);
+	const bool stale = apkenv_is_stale_handle(handle);
+	void *addr = stale ? NULL : find_symbol(handle, &symbol, caller);
+	apkenv_unlock();
+
+	if (stale)
+		set_dlerror("dlsym failed: invalid handle: %p", handle);
+	else if (!addr && version)
+		set_dlerror("undefined symbol: %s, version %s", name, version);
+	else if (!addr)
+		set_dlerror("undefined symbol: %s", name);
+	return addr;
+}
+
+void *bionic_dlsym(void *handle, const char *symbol)
+{
+	return lookup_symbol(handle, symbol, NULL, __builtin_return_address(0));
+}
+
+void *bionic_dlvsym(void *handle, const char *symbol, const char *version)
+{
+	return lookup_symbol(handle, symbol, version, __builtin_return_address(0));
 }
 
 int bionic_dladdr(const void *addr, Dl_info *info)
@@ -212,7 +316,7 @@ int bionic_dladdr(const void *addr, Dl_info *info)
 	if (si) {
 		memset(info, 0, sizeof(*info));
 
-		info->dli_fname = si->name;
+		info->dli_fname = si->fullpath;
 		info->dli_fbase = (void *)(uintptr_t)si->base;
 
 		/* Determine if any symbol in the library contains the specified address */
@@ -229,27 +333,110 @@ int bionic_dladdr(const void *addr, Dl_info *info)
 	pthread_mutex_unlock(&apkenv_dl_lock);
 
 	/* don't use else because this shouldn't be inside the critical zone */
-	if (!si)
-		return dladdr(addr, info);
+	if (!si) {
+		ret = dladdr(addr, info);
+		/* A program knows a function of the shim by its Android name. */
+		if (ret && info->dli_sname && !strncmp(info->dli_sname, "bionic_", strlen("bionic_")))
+			info->dli_sname += strlen("bionic_");
+	}
 
 	return ret;
 }
 
+/* Android has a table with one entry for each 256 KiB, and the libraries read only its size. */
+size_t bionic___cfi_shadow_size(void)
+{
+	return __atomic_load_n(&apkenv_has_cfi_library, __ATOMIC_RELAXED) ? (size_t)1 << (sizeof(void *) == 8 ? 31 : 15) : 0;
+}
+
+static void check_cfi(uint64_t type, void *pointer, void *data, const void *caller)
+{
+	cfi_check_t check = NULL;
+	Dl_info info;
+
+	if (!__atomic_load_n(&apkenv_has_cfi_library, __ATOMIC_RELAXED))
+		return;
+	apkenv_lock();
+	const soinfo *si = apkenv_find_library_at(pointer);
+	bool known = si != NULL;
+	if (si)
+		check = si->cfi_check;
+	if (!known && !(known = dladdr(pointer, &info) != 0) && (si = apkenv_find_containing_library(caller)))
+		check = si->cfi_check;
+	apkenv_unlock();
+
+	/* The check of the caller refuses an address that is not in a library. */
+	if (check)
+		check(type, pointer, data);
+	else if (!known)
+		__builtin_trap();
+}
+
+void bionic___cfi_slowpath(uint64_t type, void *pointer)
+{
+	check_cfi(type, pointer, NULL, __builtin_return_address(0));
+}
+
+void bionic___cfi_slowpath_diag(uint64_t type, void *pointer, void *data)
+{
+	check_cfi(type, pointer, data, __builtin_return_address(0));
+}
+
 int bionic_dlclose(void *handle)
 {
-	if (!do_we_have_this_handle(handle))
-		return dlclose(handle);
-
-#if 0
-	if (is_builtin_lib_handle(handle))
-		return 0;
-#endif
-
-	pthread_mutex_lock(&apkenv_dl_lock);
-	(void)apkenv_unload_library((soinfo *)handle);
-	pthread_mutex_unlock(&apkenv_dl_lock);
+	apkenv_lock();
+	handle = from_handle(handle);
+	const bool ours = do_we_have_this_handle(handle);
+	const bool stale = apkenv_is_stale_handle(handle);
+	if (ours)
+		apkenv_unload((soinfo *)handle);
+	apkenv_unlock();
+	if (!ours && (stale || !handle || dlclose(handle))) {
+		set_dlerror("dlclose failed: invalid handle: %p", handle);
+		return -1;
+	}
 	return 0;
 }
+
+#ifdef __GLIBC__
+/* libc++ has its own implementation for a libc without this function, such as musl. */
+extern void *__dso_handle;
+int __cxa_thread_atexit_impl(void (*func)(void *), void *arg, void *dso);
+
+struct thread_destructor {
+	void (*func)(void *);
+	void *arg;
+	soinfo *si;
+};
+
+static void run_thread_destructor(void *data)
+{
+	struct thread_destructor destructor = *(struct thread_destructor *)data;
+	free(data);
+	destructor.func(destructor.arg);
+	apkenv_lock();
+	apkenv_unload(destructor.si);
+	apkenv_unlock();
+}
+
+/* A library with pending destructors stays loaded after dlclose. */
+int bionic___cxa_thread_atexit_impl(void (*func)(void *), void *arg, void *dso)
+{
+	apkenv_lock();
+	soinfo *si = apkenv_find_containing_library(dso);
+	if (si)
+		si->group_root->refcount++;
+	apkenv_unlock();
+	if (!si)
+		return __cxa_thread_atexit_impl(func, arg, dso);
+
+	struct thread_destructor *destructor = malloc(sizeof(*destructor));
+	if (!destructor)
+		abort();
+	*destructor = (struct thread_destructor){ func, arg, si };
+	return __cxa_thread_atexit_impl(run_thread_destructor, destructor, &__dso_handle);
+}
+#endif
 
 #if defined(__arm__)
 //					 0000000 00011111 111112 22222222 2333333 333344444444445555555
@@ -296,7 +483,11 @@ static unsigned apkenv_libdl_chains[7] = {0, 2, 3, 4, 5, 6, 0};
 
 soinfo apkenv_libdl_info = {
     .name = "libdl.so",
+    .soname = "libdl.so",
     .flags = FLAG_LINKED,
+    .rtld_flags = RTLD_GLOBAL | RTLD_NODELETE,
+    .group_root = &apkenv_libdl_info,
+    .primary_namespace = &apkenv_default_namespace,
 
     .strtab = ANDROID_LIBDL_STRTAB,
     .symtab = apkenv_libdl_symtab,
@@ -361,6 +552,8 @@ __attribute__((constructor)) void construct(void)
 #endif
 	};
 	memcpy(apkenv_libdl_symtab, symtab, sizeof(symtab));
+
+	apkenv_debug_verbosity = getenv("LINKER_VERBOSE") != NULL;
 
 	// the config files contain overrides like libc.so -> libc_bio.so.0
 	const char *xdg_data_dirs = getenv("XDG_DATA_DIRS") ?: "/usr/local/share:/usr/share";

@@ -1,5 +1,12 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 /* for getting _r_debug out of the dynamic section */
 /* this is needed by the shim bionic linker to register stuff with gdb */
@@ -35,6 +42,11 @@ __attribute__((constructor)) void init__r_debug() {
 #endif
 }
 
+/* A program that loads Android executables can reserve space for their thread-local variables. */
+#ifndef STATIC_TLS_WORDS
+#define STATIC_TLS_WORDS 0
+#endif
+
 /* bionic stores some things relative to the thread pointer that are actually part of the ABI.
  * Some of these locations we can install our data at, some we cannot. Hopefully all the ones
  * any app decided are ABI are in the former category (or are compatible with glibc/musl ABI)
@@ -45,7 +57,7 @@ __attribute__((constructor)) void init__r_debug() {
  */
 #if defined(__arm__) || defined(__aarch64__)
 /* this is the **ONLY** thread-local variable in the main executable, which means it has a well-known placement relative to the thread pointer */
-_Thread_local uintptr_t TLS[] = {
+_Thread_local uintptr_t TLS[6 + STATIC_TLS_WORDS] = {
 	/* these are occupied by musl/glibc internal structures */
 	/* (tp - 3) =    0xXXXXXXXXXXXXXXXX */ // TLS_SLOT_STACK_MTE
 	/* (tp - 2) =    0xXXXXXXXXXXXXXXXX */ // TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE
@@ -61,8 +73,51 @@ _Thread_local uintptr_t TLS[] = {
 	/* (tp + 5) = */ 0x5555555555555555,   // TLS_SLOT_STACK_GUARD
 	/* (tp + 6) = */ 0x5555555555555555,   // TLS_SLOT_SANITIZER
 	/* (tp + 7) = */ 0x5555555555555555,   // TLS_SLOT_ART_THREAD_SELF
+#if STATIC_TLS_WORDS
+	/* The variables of the executable start here if their alignment is that of Android. */
+	[5 + STATIC_TLS_WORDS] = 1,
+#endif
 };
+
+#define STACK_GUARD_INDEX 3
+
+static int set_guard_template(struct dl_phdr_info *info, size_t size, void *guard)
+{
+	const ElfW(Phdr) *tls = NULL;
+	for (int i = 0; i < info->dlpi_phnum; i++) {
+		if (info->dlpi_phdr[i].p_type == PT_TLS)
+			tls = &info->dlpi_phdr[i];
+	}
+	// The first object is the program.
+	if (tls && tls->p_filesz >= sizeof(TLS)) {
+		uintptr_t *slot = (uintptr_t *)(info->dlpi_addr + tls->p_vaddr) + STACK_GUARD_INDEX;
+		long page = sysconf(_SC_PAGESIZE);
+		void *start = (void *)((uintptr_t)slot & -page);
+		if (!mprotect(start, page, PROT_READ | PROT_WRITE)) {
+			*slot = *(uintptr_t *)guard;
+			mprotect(start, page, PROT_READ); // the linker makes this data constant
+		}
+	}
+	return 1;
+}
+
+/* This thread and all later threads need the same value as __stack_chk_guard in libc/libc.c. */
+__attribute__((constructor, optimize("no-stack-protector"))) void init_stack_guard(void)
+{
+	uintptr_t guard;
+	memcpy(&guard, (const void *)getauxval(AT_RANDOM), sizeof(guard));
+	guard &= ~(uintptr_t)0xff;
+	TLS[STACK_GUARD_INDEX] = guard;
+	dl_iterate_phdr(set_guard_template, &guard);
+}
 #elif defined(__i386__) || defined(__x86_64__)
+#if STATIC_TLS_WORDS
+_Thread_local uintptr_t TLS[STATIC_TLS_WORDS] __attribute__((aligned(64))) = { [STATIC_TLS_WORDS - 1] = 1 };
+#endif
+
+void init_stack_guard(void)
+{
+}
 	/*
 	 * PT_TLS goes before the thread pointer but bionic's slots go after
 	 * how fucked are we? let's see what an app will access on glibc/musl if it decides
