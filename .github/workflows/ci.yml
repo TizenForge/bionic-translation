@@ -38,4 +38,4 @@ jobs:
         # The ATL flake uses this repository as its input bionic-translation.
         run: |
           nix build --no-link "github:tizenforge/android-translation-layer/tizen#default" \
-            --override-input bionic-translation "git+file://$PWD"
+            --override-input bionic-translation "git+file://$PWD?shallow=1"
