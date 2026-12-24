@@ -1491,6 +1491,36 @@ static bool apkenv_map_segment(int fd, off64_t file_offset, const ElfW(Phdr) *ph
 		    MAP_PRIVATE | MAP_FIXED, fd, file_offset + phdr->p_offset - in_page) != MAP_FAILED;
 }
 
+/*
+ * UEP of a TV before Tizen 6 can refuse code in a mapping of an unsigned file, but it does not check anonymous memory.
+ * The file mapping is the first choice because its clean pages stay in the page cache. The copy keeps the relocations.
+ */
+static int apkenv_protect_code(const soinfo *si, ElfW(Addr) start, ElfW(Addr) end, int prot)
+{
+	void *code = (void *)start;
+	size_t size = ((end + PAGE_SIZE - 1) & ~PAGE_MASK) - start;
+	if (!mprotect(code, size, prot))
+		return 0;
+
+	int refusal = errno;
+	void *content = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (content == MAP_FAILED)
+		return -1;
+	memcpy(content, code, size);
+	int error = mmap(code, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0) == MAP_FAILED ? -1 : 0;
+	if (!error) {
+		memcpy(code, content, size);
+		__builtin___clear_cache((char *)start, (char *)start + size);
+		error = mprotect(code, size, prot);
+	}
+	int saved_errno = errno;
+	munmap(content, size);
+	errno = saved_errno;
+	if (!error)
+		INFO("'%s' runs from a copy, mprotect of the file gave: %s\n", si->name, strerror(refusal));
+	return error;
+}
+
 static bool apkenv_protect_segments(const soinfo *si)
 {
 	for (size_t i = 0; i < si->phnum; i++) {
@@ -1517,7 +1547,7 @@ static bool apkenv_protect_segments(const soinfo *si)
 #endif
 		if (flags & PF_X)
 			__builtin___clear_cache((char *)start, (char *)end);
-		error |= mprotect((void *)start, end - start, prot);
+		error |= flags & PF_X ? apkenv_protect_code(si, start, end, prot) : mprotect((void *)start, end - start, prot);
 		if (error) {
 			DL_ERR("cannot protect a segment of '%s': %s", si->name, strerror(errno));
 			return false;
