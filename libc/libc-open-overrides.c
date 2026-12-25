@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -150,6 +151,19 @@ FILE *bionic_fopen(const char *path, const char *restrict mode)
 		errno = saved;
 	}
 	return fdsan_own_new_file(file);
+}
+
+DIR *open_directory(const char *path)
+{
+	char *real_path = (char *)path;
+	bool free_path = path && apply_path_overrides_func(&real_path);
+	DIR *directory = opendir(real_path);
+	if (free_path) {
+		int saved = errno;
+		free(real_path);
+		errno = saved;
+	}
+	return directory;
 }
 
 FILE *bionic_fopen64(const char *path, const char *restrict mode)

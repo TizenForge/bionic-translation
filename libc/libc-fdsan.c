@@ -241,7 +241,7 @@ static uint64_t directory_tag(DIR *directory)
 
 DIR *bionic_opendir(const char *path)
 {
-	DIR *directory = fd_table_is_full(0, 1) ? NULL : opendir(path);
+	DIR *directory = fd_table_is_full(0, 1) ? NULL : open_directory(path);
 	if (directory)
 		own_new(dirfd(directory), directory_tag(directory));
 	return directory;

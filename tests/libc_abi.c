@@ -663,13 +663,15 @@ static void fortify(void)
 int bionic_open(const char *, int, ...);
 int bionic_openat(int, const char *, int, ...);
 FILE *bionic_fopen64(const char *, const char *);
+DIR *bionic_opendir(const char *);
+int bionic_closedir(DIR *);
 void libc_bio_set_apply_path_overrides_func(_Bool (*)(char **));
 
 static _Bool replace_path(char **path)
 {
-	if (strcmp(*path, "/replaced"))
+	if (strcmp(*path, "/replaced") && strcmp(*path, "/replaced-folder"))
 		return 0;
-	*path = strdup("/dev/null");
+	*path = strdup(strcmp(*path, "/replaced") ? "/dev" : "/dev/null");
 	return 1;
 }
 
@@ -803,6 +805,10 @@ static void files(void)
 	close(fd);
 	if (file)
 		fclose(file);
+	DIR *folder = bionic_opendir("/replaced-folder");
+	CHECK(folder);
+	if (folder)
+		bionic_closedir(folder);
 }
 
 /* system calls */
